@@ -6,6 +6,10 @@ on:
       - main
     tags:
       - "v*"
+    paths-ignore:
+      - "README*.md"
+      - "docs/**"
+      - ".github/workflows/docker-ghcr.yml"
   workflow_dispatch:
 
 permissions:
@@ -21,6 +25,9 @@ env:
 
 jobs:
   publish:
+    # Forks and private development repositories must not publish to the
+    # canonical project's hard-coded GHCR destination.
+    if: github.repository == 'harry0703/MoneyPrinterTurbo'
     name: Build and publish
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -58,7 +65,10 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          pull: true
           push: true
+          provenance: mode=max
+          sbom: true
           platforms: linux/amd64,linux/arm64
           build-args: |
             DOCKER_BUILD_MIRROR=default

@@ -1,29 +1,53 @@
 import json
 import logging
 import re
-import requests
-from typing import List
+import unicodedata
+from time import perf_counter
+from typing import List, Literal
 
 from loguru import logger
-from openai import AzureOpenAI, OpenAI
-from openai.types.chat import ChatCompletion
+from openai import APIStatusError
 
 from app.config import config
+from app.models.llm_provider import DEFAULT_LLM_PROVIDER_ID, get_llm_provider
+from app.providers.llm.adapters import claude_code, gemini, litellm, qwen
+from app.providers.llm.adapters import openai as openai_adapter
+from app.providers.llm.response import (
+    _json_answer,
+    _normalize_text_response,
+)
+from app.providers.llm.transport import coerce_subscription_timeout, sanitize_error_message
+from app.utils import utils
 
 _max_retries = 5
-_DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-_DEPRECATED_GEMINI_MODELS = {"gemini-pro", "gemini-1.0-pro"}
 MIN_SCRIPT_PARAGRAPH_NUMBER = 1
 MAX_SCRIPT_PARAGRAPH_NUMBER = 10
 MAX_SCRIPT_PROMPT_LENGTH = 2000
 MAX_SCRIPT_SYSTEM_PROMPT_LENGTH = 8000
-_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
-_UNCLOSED_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
-_URL_USERINFO_RE = re.compile(r"((?:https?|wss?)://)([^/\s?#@]*:[^/\s?#@]*@)", re.IGNORECASE)
-_SENSITIVE_QUERY_RE = re.compile(
-    r"([?&](?:api[_-]?key|access[_-]?token|token|key|secret|password)=)([^&#\s]+)",
-    re.IGNORECASE,
+# “测试模型链接”只发送一条极小请求。OpenAI SDK 默认 600 秒超时并自动重试
+# 2 次，端点不可达（代理、防火墙或 DNS 故障）时，测试按钮会先长时间挂起，
+# 最后只留下一句 "Request timed out."（见 issue #1642）。这里给连接测试一个
+# 有界的短超时并禁用 SDK 重试，让失败快速、可诊断；正式的脚本生成链路保持
+# SDK 默认行为不变，避免误伤慢速推理模型和本地 Ollama 冷启动。
+LLM_CONNECTION_TEST_TIMEOUT_SECONDS = 30.0
+LLM_CONNECTION_TEST_MAX_RETRIES = 0
+# 这些片段来自 OpenAI SDK 的 APITimeoutError / APIConnectionError 以及
+# httpx 的底层连接异常文案；命中任意一个即按“端点不可达”处理。
+_CONNECTION_FAILURE_MARKERS = (
+    "timed out",
+    "timeout",
+    "connection error",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "failed to connect",
 )
+_BILLING_QUOTA_ERROR_CODES = ("insufficient_user_quota", "enterprise_member_budget_exhausted")
+
+
+class _NonRetryableLLMFailure(str):
+    """保留错误文本的调用约定，同时让脚本生成识别重试无法解决的失败。"""
+
 
 DEFAULT_SCRIPT_SYSTEM_PROMPT = """
 # Role: Video Script Generator
@@ -43,549 +67,235 @@ Generate a script for a video, depending on the subject of the video.
 """.strip()
 
 
-def _normalize_text_response(content, llm_provider: str) -> str:
-    # 不同 LLM SDK 在异常或被拦截场景下，可能返回 None、空字符串，
-    # 甚至返回非字符串对象。这里统一做兜底校验，避免后续直接调用
-    # `.replace()` 时抛出 `NoneType` 之类的属性错误。
-    if content is None:
-        raise ValueError(f"[{llm_provider}] returned empty text content")
-
-    if not isinstance(content, str):
-        raise TypeError(
-            f"[{llm_provider}] returned non-text content: {type(content).__name__}"
-        )
-
-    # MiniMax M3、DeepSeek R1 这类 reasoning 模型可能会把内部推理包在
-    # `<think>...</think>` 中返回。视频脚本和关键词只需要最终可朗读文本，
-    # 如果不在服务层统一清理，WebUI、字幕和配音都会把思考过程当正文处理。
-    content = _THINK_BLOCK_RE.sub("", content)
-    content = _UNCLOSED_THINK_BLOCK_RE.sub("", content).strip()
-    if not content:
-        raise ValueError(f"[{llm_provider}] returned empty text content")
-
-    return content.replace("\n", "")
-
-
-def _sanitize_error_message(error: object) -> str:
+def _resolve_provider_field_value(raw_value, default_value):
     """
-    清理返回给 WebUI/API 的错误信息，避免自定义 base_url 中的凭据泄露。
+    只有「未配置」时才回退到 Registry 默认值。
 
-    一些 OpenAI-compatible SDK 会把请求 URL 原样拼进异常信息。如果用户为了
-    代理网关配置了 `https://user:pass@example.com/v1`，直接返回 `str(e)`
-    就会把密码暴露给页面、API 调用方或后续日志。这里仅处理错误文案，不改变
-    实际请求地址，避免影响正常调用链路。
+    之前用 `raw or default_value`，会把 0 和 false 这类合法取值也当成未配置
+    替换掉：`claude_code_timeout = 0` 被静默改成 300，而 `"0"` 却报错。默认值
+    只在 None 或空白字符串时生效，配置校验才能对所有写法保持一致。
     """
-    message = str(error)
-    message = _URL_USERINFO_RE.sub(r"\1***:***@", message)
-    message = _SENSITIVE_QUERY_RE.sub(r"\1***", message)
-    return message
+    if raw_value is None:
+        return default_value
+    if isinstance(raw_value, str) and not raw_value.strip():
+        return default_value
+    return raw_value
 
 
-def _extract_chat_completion_text(response, llm_provider: str) -> str:
-    # OpenAI 兼容接口在异常场景下，可能返回没有 choices、
-    # 或者 choices/message/content 为空的响应对象。
-    # 这里统一做结构校验，避免出现 `NoneType is not subscriptable`
-    # 这类底层属性访问错误。
-    choices = getattr(response, "choices", None)
-    if not choices:
-        raise ValueError(f"[{llm_provider}] returned empty choices")
+def _explain_connection_test_failure(error_message: str) -> str:
+    """为超时/连接类失败补充排查方向，而不是只显示一句 SDK 原始文案。
 
-    first_choice = choices[0]
-    message = getattr(first_choice, "message", None)
-    if message is None:
-        raise ValueError(f"[{llm_provider}] returned empty message")
+    issue #1642 中用户的 API 本身可用，失败原因是本机到端点的链路问题
+    （代理、防火墙或 DNS），但 "Request timed out." 没有指向任何可能原因。
+    其它错误（鉴权、配额等）保持原文返回。
+    """
+    normalized = (error_message or "").lower()
+    if not any(marker in normalized for marker in _CONNECTION_FAILURE_MARKERS):
+        return error_message
+    return (
+        f"{error_message} (the request did not complete within "
+        f"{LLM_CONNECTION_TEST_TIMEOUT_SECONDS:.0f}s). Please check that the "
+        "configured base URL is reachable from this machine, and that no proxy "
+        "or firewall is blocking the request."
+    )
 
-    content = getattr(message, "content", None)
-    return _normalize_text_response(content, llm_provider)
 
-
-def _get_response_field(value, key: str):
-    """兼容 dict 和 SDK 响应对象的字段读取。"""
-    if isinstance(value, dict):
-        return value.get(key)
-
+def _generate_response(
+    prompt: str,
+    app_config=None,
+    request_timeout: float | None = None,
+    max_retries: int | None = None,
+) -> str:
+    credentials = []
+    provider = None
     try:
-        return value[key]
-    except (KeyError, TypeError, AttributeError):
-        return getattr(value, key, None)
+        # WebUI 在视频生成期间允许用户准备下一条文案。调用方可以传入提交瞬间
+        # 的配置快照，确保模型请求重试期间不会因为后台任务结束并应用新配置，
+        # 而切换到另一个 Provider、Base URL 或模型。
+        runtime_app_config = app_config if app_config is not None else config.app
+        llm_provider = str(
+            runtime_app_config.get("llm_provider", DEFAULT_LLM_PROVIDER_ID)
+        ).lower()
+        provider = get_llm_provider(llm_provider)
+        if provider is None:
+            raise ValueError(f"{llm_provider}: unsupported llm provider")
 
-
-def _extract_qwen_generation_text(response) -> str:
-    """
-    从 DashScope Generation 响应中提取文本。
-
-    Qwen 使用 `messages` 调用时返回的是 chat 结构：
-    `output.choices[0].message.content`；旧 completion 形态才会返回
-    `output.text`。这里两个路径都兼容，避免 `output.text` 为 None 时
-    继续 `.replace()` 触发不可诊断的 AttributeError。
-    """
-    output = _get_response_field(response, "output")
-    choices = _get_response_field(output, "choices") if output else None
-    if choices is not None:
-        if not choices:
-            logger.warning("Qwen returned an empty choices list")
-            raise ValueError("[qwen] returned empty choices")
-
-        first_choice = choices[0]
-        message = _get_response_field(first_choice, "message")
-        content = _get_response_field(message, "content") if message else None
-        if content is not None:
-            return _normalize_text_response(content, "qwen")
-
-    text = _get_response_field(output, "text") if output else None
-    return _normalize_text_response(text, "qwen")
-
-
-def _generate_response(prompt: str) -> str:
-    try:
-        content = ""
-        llm_provider = config.app.get("llm_provider", "openai")
         logger.info(f"llm provider: {llm_provider}")
-        if llm_provider == "g4f":
-            if not config.app.get("enable_g4f", False):
-                raise ValueError(
-                    "g4f provider is disabled by default because it relies on "
-                    "reverse-engineered third-party endpoints. Set enable_g4f=true "
-                    "in config.toml only if you understand and accept the security, "
-                    "reliability, and legal risks."
-                )
+        # TOML supports many value types. A malformed saved override must not
+        # redirect a real request (potentially with credentials) to a default.
+        def configured_text(suffix):
+            key = provider.config_key(suffix)
+            value = runtime_app_config.get(key)
+            if value is None:
+                return ""
+            if not isinstance(value, str):
+                raise ValueError(f"{llm_provider}: {key} must be a string")
+            return value
 
+        api_key = configured_text("api_key").strip()
+        credentials.append(api_key)
+        configured_model = configured_text("model_name")
+        model_name = provider.resolve_model_name(
+            configured_model, configured_text("base_url")
+        )
+        if configured_model and model_name != configured_model:
             logger.warning(
-                "g4f provider is enabled. This provider may be unstable and carries "
-                "supply-chain and terms-of-service risks. Prefer official providers, "
-                "OpenAI-compatible APIs, LiteLLM, Ollama, or local inference for production."
+                f"{llm_provider} model '{configured_model}' is deprecated, "
+                f"fallback to '{model_name}'"
             )
-            try:
-                import g4f
-            except ImportError as e:
+        configured_base_url = configured_text("base_url")
+        base_url = provider.resolve_base_url(configured_base_url)
+        if configured_base_url and configured_base_url.strip().rstrip("/") in {
+            url.rstrip("/") for url in provider.deprecated_base_urls
+        }:
+            logger.warning(
+                f"{llm_provider} base URL '{configured_base_url}' is deprecated, "
+                f"fallback to '{base_url}'"
+            )
+        adapter = provider.adapter
+        api_version = ""
+
+        # Ollama 的默认地址依赖当前是否运行在容器中，无法作为静态 Registry
+        # 值保存；Registry 仍负责模型和必填规则，运行环境差异在这里解析。
+        if llm_provider == "ollama":
+            api_key = "ollama"
+            if not base_url:
+                base_url = config.get_default_ollama_base_url()
+
+        if adapter == "azure":
+            api_version = runtime_app_config.get(
+                provider.config_key("api_version"), "2024-02-15-preview"
+            )
+
+        extra_values = {
+            field.config_suffix: _resolve_provider_field_value(
+                runtime_app_config.get(provider.config_key(field.config_suffix)),
+                field.default_value,
+            )
+            for field in provider.extra_fields
+        }
+
+        if provider.requires_api_key and not api_key:
+            raise ValueError(
+                f"{llm_provider}: api_key is not set, please set it in the config.toml file."
+            )
+        if provider.requires_model_name and not model_name:
+            raise ValueError(
+                f"{llm_provider}: model_name is not set, please set it in the config.toml file."
+            )
+        if provider.requires_base_url and not base_url:
+            raise ValueError(
+                f"{llm_provider}: base_url is not set, please set it in the config.toml file."
+            )
+
+        for field in provider.extra_fields:
+            if field.required and not extra_values[field.config_suffix]:
                 raise ValueError(
-                    "g4f package is not installed by default. Install the optional "
-                    "dependency with `uv sync --extra g4f` only if you understand "
-                    "and accept the provider risks."
-                ) from e
+                    f"{llm_provider}: {field.config_suffix} is not set, "
+                    "please set it in the config.toml file."
+                )
 
-            model_name = config.app.get("g4f_model_name", "")
-            if not model_name:
-                model_name = "gpt-3.5-turbo-16k-0613"
-            content = g4f.ChatCompletion.create(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
+        if adapter == "qwen":
+            return qwen.generate(
+                prompt=prompt, model_name=model_name, llm_provider=llm_provider,
+                api_key=api_key, base_url=base_url, request_timeout=request_timeout,
             )
-        else:
-            api_version = ""  # for azure
-            if llm_provider == "moonshot":
-                api_key = config.app.get("moonshot_api_key")
-                model_name = config.app.get("moonshot_model_name")
-                base_url = "https://api.moonshot.cn/v1"
-            elif llm_provider == "ollama":
-                # api_key = config.app.get("openai_api_key")
-                api_key = "ollama"  # any string works but you are required to have one
-                model_name = config.app.get("ollama_model_name")
-                base_url = config.app.get("ollama_base_url", "")
-                if not base_url:
-                    base_url = config.get_default_ollama_base_url()
-            elif llm_provider == "openai":
-                api_key = config.app.get("openai_api_key")
-                model_name = config.app.get("openai_model_name")
-                base_url = config.app.get("openai_base_url", "")
-                if not base_url:
-                    base_url = "https://api.openai.com/v1"
-            elif llm_provider == "aihubmix":
-                api_key = config.app.get("aihubmix_api_key")
-                model_name = config.app.get("aihubmix_model_name")
-                base_url = config.app.get("aihubmix_base_url", "")
-                # AIHubMix 兼容 OpenAI Chat Completions 协议。这里使用独立
-                # provider 保存合作方的默认网关和推荐模型，避免把推广链接、
-                # 默认模型等合作配置混进普通 OpenAI provider，影响现有用户。
-                if not base_url:
-                    base_url = "https://aihubmix.com/v1"
-                if not model_name:
-                    model_name = "gpt-5.4-mini"
-            elif llm_provider == "aimlapi":
-                api_key = config.app.get("aimlapi_api_key")
-                model_name = config.app.get("aimlapi_model_name")
-                base_url = config.app.get("aimlapi_base_url", "")
-                if not base_url:
-                    base_url = "https://api.aimlapi.com/v1"
-                if not model_name:
-                    model_name = "openai/gpt-4o-mini"
-            elif llm_provider == "oneapi":
-                api_key = config.app.get("oneapi_api_key")
-                model_name = config.app.get("oneapi_model_name")
-                base_url = config.app.get("oneapi_base_url", "")
-            elif llm_provider == "azure":
-                api_key = config.app.get("azure_api_key")
-                model_name = config.app.get("azure_model_name")
-                base_url = config.app.get("azure_base_url", "")
-                api_version = config.app.get("azure_api_version", "2024-02-15-preview")
-            elif llm_provider == "gemini":
-                api_key = config.app.get("gemini_api_key")
-                model_name = config.app.get("gemini_model_name")
-                base_url = config.app.get("gemini_base_url", "")
-                # Gemini 旧模型名已经陆续下线，这里自动兼容历史配置，
-                # 避免用户沿用旧值时直接收到 404。
-                if not model_name:
-                    model_name = _DEFAULT_GEMINI_MODEL
-                elif model_name in _DEPRECATED_GEMINI_MODELS:
-                    logger.warning(
-                        f"gemini model '{model_name}' is deprecated, fallback to '{_DEFAULT_GEMINI_MODEL}'"
-                    )
-                    model_name = _DEFAULT_GEMINI_MODEL
-            elif llm_provider == "grok":
-                api_key = config.app.get("grok_api_key")
-                model_name = config.app.get("grok_model_name")
-                base_url = config.app.get("grok_base_url", "")
-                if not base_url:
-                    base_url = "https://api.x.ai/v1"
-            elif llm_provider == "groq":
-                api_key = config.app.get("groq_api_key")
-                model_name = config.app.get("groq_model_name")
-                if not model_name:
-                    model_name = "llama-3.3-70b-versatile"
-                base_url = config.app.get("groq_base_url", "")
-                if not base_url:
-                    base_url = "https://api.groq.com/openai/v1"
-            elif llm_provider == "qwen":
-                api_key = config.app.get("qwen_api_key")
-                model_name = config.app.get("qwen_model_name")
-                base_url = "***"
-            elif llm_provider == "cloudflare":
-                api_key = config.app.get("cloudflare_api_key")
-                model_name = config.app.get("cloudflare_model_name")
-                account_id = config.app.get("cloudflare_account_id")
-                base_url = "***"
-            elif llm_provider == "minimax":
-                api_key = config.app.get("minimax_api_key")
-                model_name = config.app.get("minimax_model_name")
-                base_url = config.app.get("minimax_base_url", "")
-                if not base_url:
-                    base_url = "https://api.minimax.io/v1"
-            elif llm_provider == "evolink":
-                api_key = config.app.get("evolink_api_key")
-                model_name = config.app.get("evolink_model_name")
-                base_url = config.app.get("evolink_base_url", "")
-                if not base_url:
-                    base_url = "https://direct.evolink.ai/v1"
-                if not model_name:
-                    model_name = "gpt-5.5"
-            elif llm_provider == "mimo":
-                api_key = config.app.get("mimo_api_key")
-                model_name = config.app.get("mimo_model_name")
-                base_url = config.app.get("mimo_base_url", "")
-                # Xiaomi MiMo 官方文档说明其兼容 OpenAI Chat Completions 协议。
-                # 这里使用独立 provider 保存默认地址和模型名，用户不用把 MiMo
-                # 当作 OpenAI 自定义 base_url 配置，也便于后续继续接入 MiMo
-                # 多模态或 TTS 能力时保持边界清晰。
-                if not base_url:
-                    base_url = "https://api.xiaomimimo.com/v1"
-                if not model_name:
-                    model_name = "mimo-v2.5-pro"
-            elif llm_provider == "deepseek":
-                api_key = config.app.get("deepseek_api_key")
-                model_name = config.app.get("deepseek_model_name")
-                base_url = config.app.get("deepseek_base_url")
-                if not base_url:
-                    base_url = "https://api.deepseek.com"
-            elif llm_provider == "modelscope":
-                api_key = config.app.get("modelscope_api_key")
-                model_name = config.app.get("modelscope_model_name")
-                base_url = config.app.get("modelscope_base_url")
-                if not base_url:
-                    base_url = "https://api-inference.modelscope.cn/v1/"
-            elif llm_provider == "ernie":
-                api_key = config.app.get("ernie_api_key")
-                secret_key = config.app.get("ernie_secret_key")
-                base_url = config.app.get("ernie_base_url")
-                model_name = "***"
-                if not secret_key:
-                    raise ValueError(
-                        f"{llm_provider}: secret_key is not set, please set it in the config.toml file."
-                    )
-            elif llm_provider == "pollinations":
-                try:
-                    base_url = config.app.get("pollinations_base_url", "")
-                    if not base_url:
-                        base_url = "https://text.pollinations.ai/openai"
-                    model_name = config.app.get("pollinations_model_name", "openai-fast")
-                   
-                    # Prepare the payload
-                    payload = {
-                        "model": model_name,
-                        "messages": [
-                            {"role": "user", "content": prompt}
-                        ],
-                        "seed": 101  # Optional but helps with reproducibility
-                    }
-                    
-                    # Optional parameters if configured
-                    if config.app.get("pollinations_private"):
-                        payload["private"] = True
-                    if config.app.get("pollinations_referrer"):
-                        payload["referrer"] = config.app.get("pollinations_referrer")
-                    
-                    headers = {
-                        "Content-Type": "application/json"
-                    }
-                    
-                    # Make the API request
-                    response = requests.post(base_url, headers=headers, json=payload)
-                    response.raise_for_status()
-                    result = response.json()
-                    
-                    if result and "choices" in result and len(result["choices"]) > 0:
-                        content = result["choices"][0]["message"]["content"]
-                        return _normalize_text_response(content, llm_provider)
-                    else:
-                        raise Exception(f"[{llm_provider}] returned an invalid response format")
-                        
-                except requests.exceptions.RequestException as e:
-                    raise Exception(f"[{llm_provider}] request failed: {str(e)}")
-                except Exception as e:
-                    raise Exception(f"[{llm_provider}] error: {str(e)}")
 
-            elif llm_provider == "litellm":
-                model_name = config.app.get("litellm_model_name")
-
-            if llm_provider not in ["pollinations", "ollama", "litellm"]:  # Skip validation for providers that don't require API key
-                if not api_key:
-                    raise ValueError(
-                        f"{llm_provider}: api_key is not set, please set it in the config.toml file."
-                    )
-                if not model_name:
-                    raise ValueError(
-                        f"{llm_provider}: model_name is not set, please set it in the config.toml file."
-                    )
-                if not base_url and llm_provider not in ["gemini"]:
-                    raise ValueError(
-                        f"{llm_provider}: base_url is not set, please set it in the config.toml file."
-                    )
-
-            if llm_provider == "qwen":
-                import dashscope
-                from dashscope.api_entities.dashscope_response import GenerationResponse
-
-                dashscope.api_key = api_key
-                response = dashscope.Generation.call(
-                    model=model_name, messages=[{"role": "user", "content": prompt}]
-                )
-                if response:
-                    if isinstance(response, GenerationResponse):
-                        status_code = response.status_code
-                        if status_code != 200:
-                            raise Exception(
-                                f'[{llm_provider}] returned an error response: "{response}"'
-                            )
-
-                        return _extract_qwen_generation_text(response)
-                    else:
-                        raise Exception(
-                            f'[{llm_provider}] returned an invalid response: "{response}"'
-                        )
-                else:
-                    raise Exception(f"[{llm_provider}] returned an empty response")
-
-            if llm_provider == "gemini":
-                import google.generativeai as genai
-
-                if not base_url:
-                    genai.configure(api_key=api_key, transport="rest")
-                else:
-                    genai.configure(api_key=api_key, transport="rest", client_options={'api_endpoint': base_url})
-
-                generation_config = {
-                    "temperature": 0.5,
-                    "top_p": 1,
-                    "top_k": 1,
-                    "max_output_tokens": 2048,
-                }
-
-                safety_settings = [
-                    {
-                        "category": "HARM_CATEGORY_HARASSMENT",
-                        "threshold": "BLOCK_ONLY_HIGH",
-                    },
-                    {
-                        "category": "HARM_CATEGORY_HATE_SPEECH",
-                        "threshold": "BLOCK_ONLY_HIGH",
-                    },
-                    {
-                        "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-                        "threshold": "BLOCK_ONLY_HIGH",
-                    },
-                    {
-                        "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
-                        "threshold": "BLOCK_ONLY_HIGH",
-                    },
-                ]
-
-                model = genai.GenerativeModel(
-                    model_name=model_name,
-                    generation_config=generation_config,
-                    safety_settings=safety_settings,
-                )
-
-                try:
-                    response = model.generate_content(prompt)
-                    candidates = response.candidates
-                    generated_text = candidates[0].content.parts[0].text
-                except (AttributeError, IndexError) as e:
-                    logger.warning(
-                        f"gemini returned invalid response content: {str(e)}"
-                    )
-                    raise ValueError(
-                        f"[{llm_provider}] returned invalid response content"
-                    )
-
-                return _normalize_text_response(generated_text, llm_provider)
-
-            if llm_provider == "cloudflare":
-                response = requests.post(
-                    f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model_name}",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": "You are a friendly assistant",
-                            },
-                            {"role": "user", "content": prompt},
-                        ]
-                    },
-                )
-                result = response.json()
-                logger.info(result)
-                return _normalize_text_response(result["result"]["response"], llm_provider)
-
-            if llm_provider == "ernie":
-                response = requests.post(
-                    "https://aip.baidubce.com/oauth/2.0/token", 
-                    params={
-                        "grant_type": "client_credentials",
-                        "client_id": api_key,
-                        "client_secret": secret_key,
-                    }
-                )
-                access_token = response.json().get("access_token")
-                url = f"{base_url}?access_token={access_token}"
-
-                payload = json.dumps(
-                    {
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.5,
-                        "top_p": 0.8,
-                        "penalty_score": 1,
-                        "disable_search": False,
-                        "enable_citation": False,
-                        "response_format": "text",
-                    }
-                )
-                headers = {"Content-Type": "application/json"}
-
-                response = requests.request(
-                    "POST", url, headers=headers, data=payload
-                ).json()
-                return _normalize_text_response(response.get("result"), llm_provider)
-
-            if llm_provider == "litellm":
-                import litellm
-
-                if not model_name:
-                    raise ValueError(
-                        f"{llm_provider}: model_name is not set, please set it in the config.toml file."
-                    )
-
-                response = litellm.completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    drop_params=True,
-                )
-
-                if not response:
-                    raise ValueError(f"[{llm_provider}] returned empty response")
-                if not getattr(response, "choices", None):
-                    raise ValueError(f"[{llm_provider}] returned empty response")
-
-                return _extract_chat_completion_text(response, llm_provider)
-
-            if llm_provider == "azure":
-                # Azure OpenAI SDK 使用 `azure_endpoint` 和 `api_version` 生成专用请求地址，
-                # 不能继续复用下面普通 OpenAI-compatible 的 `base_url` 初始化逻辑。
-                # 这里在 Azure 分支内完成请求并立即返回，避免客户端被后续 fallback
-                # 覆盖，导致用户配置的 Azure 凭证通过校验但实际请求没有被使用。
-                logger.info(f"requesting azure chat completion, model: {model_name}")
-                client = AzureOpenAI(
-                    api_key=api_key,
-                    api_version=api_version,
-                    azure_endpoint=base_url,
-                )
-                response = client.chat.completions.create(
-                    model=model_name, messages=[{"role": "user", "content": prompt}]
-                )
-                if response:
-                    if isinstance(response, ChatCompletion):
-                        return _extract_chat_completion_text(response, llm_provider)
-                    else:
-                        raise Exception(
-                            f'[{llm_provider}] returned an invalid response: "{response}", please check your network '
-                            f"connection and try again."
-                        )
-                else:
-                    raise Exception(
-                        f"[{llm_provider}] returned an empty response, please check your network connection and try again."
-                    )
-
-            if llm_provider == "modelscope":
-                content = ''
-                client = OpenAI(
-                    api_key=api_key,
-                    base_url=base_url,
-                )
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    extra_body={"enable_thinking": False},
-                    stream=True
-                )
-                if response:
-                    for chunk in response:
-                        if not chunk.choices:
-                            continue
-                        delta = chunk.choices[0].delta
-                        if delta and delta.content:
-                            content += delta.content
-                    
-                    if not content.strip():
-                        raise ValueError("Empty content in stream response")
-                    
-                    return _normalize_text_response(content, llm_provider)
-                else:
-                    raise Exception(f"[{llm_provider}] returned an empty response")
-
-            else:
-                client = OpenAI(
-                    api_key=api_key,
-                    base_url=base_url,
-                )
-
-            response = client.chat.completions.create(
-                model=model_name, messages=[{"role": "user", "content": prompt}]
+        if adapter == "gemini":
+            return gemini.generate(
+                prompt=prompt, model_name=model_name, llm_provider=llm_provider,
+                api_key=api_key, base_url=base_url, request_timeout=request_timeout,
+                max_retries=max_retries,
             )
-            if response:
-                if isinstance(response, ChatCompletion):
-                    return _extract_chat_completion_text(response, llm_provider)
-                else:
-                    raise Exception(
-                        f'[{llm_provider}] returned an invalid response: "{response}", please check your network '
-                        f"connection and try again."
-                    )
-            else:
-                raise Exception(
-                    f"[{llm_provider}] returned an empty response, please check your network connection and try again."
-                )
 
-        return _normalize_text_response(content, llm_provider)
+        if adapter == "litellm":
+            return litellm.generate(
+                prompt=prompt, model_name=model_name, llm_provider=llm_provider,
+                base_url=base_url, request_timeout=request_timeout,
+                max_retries=max_retries,
+            )
+
+        if adapter in {"openai_codex", "openai_chatgpt"}:
+            if adapter == "openai_chatgpt":
+                from app.services import chatgpt_oauth as subscription_provider
+            else:
+                from app.services import codex_oauth as subscription_provider
+
+            timeout_seconds = coerce_subscription_timeout(
+                extra_values.get("timeout"), provider.config_key("timeout")
+            )
+            if request_timeout is not None:
+                timeout_seconds = min(timeout_seconds, request_timeout)
+            return _normalize_text_response(
+                subscription_provider.generate_text(prompt, model_name, timeout_seconds),
+                llm_provider,
+            )
+
+        if adapter == "claude_code":
+            return claude_code.generate(
+                prompt=prompt, model_name=model_name, llm_provider=llm_provider,
+                provider=provider, extra_values=extra_values,
+                request_timeout=request_timeout,
+            )
+
+        if adapter in openai_adapter.ADAPTERS:
+            return openai_adapter.generate(
+                adapter=adapter, prompt=prompt, model_name=model_name,
+                llm_provider=llm_provider, api_key=api_key, base_url=base_url,
+                api_version=api_version, extra_values=extra_values,
+                request_timeout=request_timeout, max_retries=max_retries,
+                credentials=credentials,
+                default_headers=provider.request_headers_for(base_url),
+            )
+
+        raise ValueError(f"{llm_provider}: unsupported LLM adapter '{adapter}'")
+
     except Exception as e:
-        return f"Error: {_sanitize_error_message(e)}"
+        error_response = f"Error: {sanitize_error_message(e, credentials=credentials)}"
+        # 保留通用余额判断，令牌权限等拒绝原因按各服务商的错误码识别。
+        if isinstance(e, APIStatusError) and (
+            e.status_code == 402
+            or (e.status_code == 403 and e.code in _BILLING_QUOTA_ERROR_CODES)
+            or (provider is not None and (e.status_code, e.code) in provider.non_retryable_errors)
+        ):
+            return _NonRetryableLLMFailure(error_response)
+        return error_response
+
+
+def test_connection(app_config=None) -> tuple[bool, str, float]:
+    """
+    使用当前 Provider 配置发起一次最小请求，验证实际生成链路是否可用。
+
+    连接测试直接复用 `_generate_response()`，因此会覆盖 API Key、Base URL、
+    模型名称和 Provider 专用字段，但不会进入脚本生成的重试逻辑，也不会发送
+    用户的视频主题或文案。请求使用有界的短超时并禁用 SDK 自动重试：端点
+    不可达（代理、防火墙或 DNS 故障）时快速失败，并附上排查方向，而不是
+    挂起数分钟后只留下 "Request timed out."（issue #1642）。返回值依次为
+    成功状态、错误信息和请求耗时。
+    """
+    started_at = perf_counter()
+    response = _generate_response(
+        prompt="Reply with exactly: OK",
+        **({"app_config": app_config} if app_config is not None else {}),
+        request_timeout=LLM_CONNECTION_TEST_TIMEOUT_SECONDS,
+        max_retries=LLM_CONNECTION_TEST_MAX_RETRIES,
+    )
+    elapsed = perf_counter() - started_at
+
+    if not response:
+        error_message = "LLM returned an empty response"
+        logger.warning(f"llm connection test failed: {error_message}")
+        return False, error_message, elapsed
+
+    if response.startswith("Error:"):
+        error_message = _explain_connection_test_failure(
+            response.removeprefix("Error:").strip()
+        )
+        logger.warning(f"llm connection test failed: {error_message}")
+        return False, error_message, elapsed
+
+    logger.info(f"llm connection test succeeded, elapsed: {elapsed:.2f}s")
+    return True, "", elapsed
 
 
 def _limit_script_text(text: str | None, max_length: int, field_name: str) -> str:
@@ -612,8 +322,7 @@ def _normalize_script_paragraph_number(paragraph_number: int | None) -> int:
         # WebUI 和 API 都会限制范围；这里兜底处理内部调用，避免异常参数直接扩大
         # LLM 生成成本或生成空结果。
         logger.warning(
-            "script paragraph_number is out of range and will be clamped: "
-            f"{value}"
+            f"script paragraph_number is out of range and will be clamped: {value}"
         )
         return max(MIN_SCRIPT_PARAGRAPH_NUMBER, min(value, MAX_SCRIPT_PARAGRAPH_NUMBER))
 
@@ -662,6 +371,7 @@ def generate_script(
     paragraph_number: int = 1,
     video_script_prompt: str = "",
     custom_system_prompt: str = "",
+    app_config=None,
 ) -> str:
     paragraph_number = _normalize_script_paragraph_number(paragraph_number)
     video_script_prompt = _limit_script_text(
@@ -685,15 +395,41 @@ def generate_script(
         f"has_custom_system_prompt={bool(custom_system_prompt.strip())}"
     )
 
+    # A prompt that shows a pause tag, such as "[pause: 2s]", asks for them in the script.
+    keep_pause_tags = utils.has_pause_tags(
+        f"{video_script_prompt}\n{custom_system_prompt}"
+    )
+
+    def remove_bracket_group(match):
+        group = match.group()
+        if keep_pause_tags and utils.PAUSE_TAG_PATTERN.fullmatch(group):
+            return group
+        return ""
+
     def format_response(response):
         # Clean the script
-        # Remove asterisks, hashes
+        # Remove emphasis and heading markers without changing inline names
+        # or musical notes such as C#, F# and G#.
         response = response.replace("*", "")
-        response = response.replace("#", "")
+        response = re.sub(
+            r"(?m)^[ \t]{0,3}#{1,6}[ \t]+(.*?)[ \t]*$",
+            lambda match: re.sub(r"[ \t]+#+[ \t]*$", "", match.group(1)),
+            response,
+        )
 
-        # Remove markdown syntax
-        response = re.sub(r"\[.*\]", "", response)
-        response = re.sub(r"\(.*\)", "", response)
+        # Link labels are narration; discard destinations before stripping
+        # bracketed stage directions. Common parenthesized URL components fit.
+        response = re.sub(
+            r"\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)",
+            lambda match: match.group(1),
+            response,
+        )
+
+        # Remove markdown syntax.  Use non-greedy .*? so each bracket/paren
+        # group is removed independently; the greedy form would eat all text
+        # between the first opener and the last closer on the same line.
+        response = re.sub(r"\[.*?\]", remove_bracket_group, response)
+        response = re.sub(r"\(.*?\)", remove_bracket_group, response)
 
         # Split the script into paragraphs
         paragraphs = response.split("\n\n")
@@ -706,25 +442,37 @@ def generate_script(
 
     for i in range(_max_retries):
         try:
-            response = _generate_response(prompt=prompt)
+            if app_config is None:
+                response = _generate_response(prompt=prompt)
+            else:
+                response = _generate_response(prompt=prompt, app_config=app_config)
+            if isinstance(response, _NonRetryableLLMFailure):
+                logger.error(f"failed to generate script: {response}")
+                return ""
+            if isinstance(response, str) and response.startswith("Error: "):
+                # _generate_response returns provider failures as text. Passing
+                # that text through would make the task treat it as narration.
+                raise ValueError(response)
             if response:
-                final_script = format_response(response)
+                candidate = format_response(_strip_code_fence(response)).strip()
             else:
                 logging.error("gpt returned an empty response")
+                candidate = ""
 
-            # g4f may return an error message
-            if final_script and "当日额度已消耗完" in final_script:
-                raise ValueError(final_script)
+            # Some upstream providers may return quota errors as plain text.
+            if candidate and "当日额度已消耗完" in candidate:
+                raise ValueError(candidate)
 
-            if final_script:
+            if candidate:
+                final_script = candidate
                 break
         except Exception as e:
             logger.error(f"failed to generate script: {e}")
 
-        if i < _max_retries:
+        if i < _max_retries - 1:
             logger.warning(f"failed to generate video script, trying again... {i + 1}")
-    if "Error: " in final_script:
-        logger.error(f"failed to generate video script: {final_script}")
+    if not final_script:
+        logger.error("failed to generate video script after retries")
     else:
         logger.success(f"completed: \n{final_script}")
     return final_script.strip()
@@ -746,12 +494,32 @@ def _strip_code_fence(text: str) -> str:
     return t.strip()
 
 
+def _extract_embedded_json(text: str, opening: str):
+    """Decode one complete JSON value without absorbing later prose/examples."""
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(text or ""):
+        if character != opening:
+            continue
+        try:
+            value, _end = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        return value
+    raise ValueError("response contains no complete JSON value")
+
+
 def generate_terms(
     video_subject: str,
     video_script: str,
     amount: int = 5,
     match_script_order: bool = False,
+    app_config=None,
+    *,
+    keyword_language: Literal["en", "zh"] = "en",
+    split_commas: bool = False,
 ) -> List[str]:
+    """Split English terms for comma-separated fields only; list entries can be paid prompts."""
+    video_script = utils.remove_pause_tags(video_script or "").strip()
     if match_script_order:
         goal = (
             f"Generate {amount} chronological stock-video search terms that follow "
@@ -765,10 +533,7 @@ def generate_terms(
         # 的 4 个示例误导，导致长文案只返回少量关键词，影响素材覆盖度。
         example_terms = [
             "opening visual topic",
-            *[
-                f"script visual topic {index}"
-                for index in range(2, max(amount, 1))
-            ],
+            *[f"script visual topic {index}" for index in range(2, max(amount, 1))],
             "final visual topic",
         ]
         output_example = json.dumps(example_terms[:amount], ensure_ascii=False)
@@ -783,6 +548,37 @@ def generate_terms(
             '"search term 4", "search term 5"]'
         )
 
+    term_rule = (
+        "each search term should consist of 1-3 words, "
+        "always add the main subject of the video."
+    )
+    language_rule = "reply with english search terms only."
+    language_reminder = (
+        "Please note that you must use English for generating video search terms; "
+        "Chinese is not accepted."
+    )
+    if keyword_language == "zh":
+        term_rule = (
+            "每个关键词用简短的中文短语描述一个素材库里可检索的画面，"
+            "提取人物、物体、动作或场景。避开抽象概念和重复画面，"
+            "在数量限制内覆盖文案开头、中段和结尾的代表场景。"
+        )
+        language_rule = "每个关键词都必须包含简体中文，可保留 AI 等常用缩写。"
+        language_reminder = ""
+        output_example = json.dumps(
+            [
+                "海边日出",
+                "渔船出港",
+                "渔船撒网",
+                "渔网收鱼",
+                "海鲜市场",
+                "厨师切鱼",
+                "烤鱼特写",
+                "港口夜景",
+            ][:amount],
+            ensure_ascii=False,
+        )
+
     prompt = f"""
 # Role: Video Search Terms Generator
 
@@ -791,10 +587,10 @@ def generate_terms(
 
 ## Constrains:
 1. the search terms are to be returned as a json-array of strings.
-2. each search term should consist of 1-3 words, always add the main subject of the video.
+2. {term_rule}
 3. you must only return the json-array of strings. you must not return anything else. you must not return the script.
 4. the search terms must be related to the subject of the video.
-5. reply with english search terms only.
+5. {language_rule}
 {ordering_rule}
 
 ## Output Example:
@@ -807,44 +603,60 @@ def generate_terms(
 ### Video Script
 {video_script}
 
-Please note that you must use English for generating video search terms; Chinese is not accepted.
+{language_reminder}
 """.strip()
 
-    logger.info(
-        f"subject: {video_subject}, match_script_order: {match_script_order}"
-    )
+    logger.info(f"subject: {video_subject}, match_script_order: {match_script_order}")
 
     search_terms = []
     response = ""
     for i in range(_max_retries):
+        search_terms = []
         try:
-            response = _generate_response(prompt)
-            if "Error: " in response:
-                logger.error(f"failed to generate video script: {response}")
-                return response
+            with _json_answer():
+                if app_config is None:
+                    response = _generate_response(prompt)
+                else:
+                    response = _generate_response(prompt, app_config=app_config)
+            if response.startswith("Error: "):
+                # generate_terms 的公开返回类型是 List[str]。如果把 Provider 的
+                # 错误文案原样返回，下游只做空值判断时会把非空字符串误认为成功，
+                # 素材下载循环还会按字符遍历错误文案，产生无意义的外部请求。
+                # 这里统一返回空列表，让任务编排层在真实故障位置立即结束任务。
+                logger.error(f"failed to generate video terms: {response}")
+                return []
             search_terms = json.loads(_strip_code_fence(response))
-            if not isinstance(search_terms, list) or not all(
-                isinstance(term, str) for term in search_terms
-            ):
-                logger.error("response is not a list of strings.")
-                continue
-
         except Exception as e:
             logger.warning(f"failed to generate video terms: {str(e)}")
             if response:
-                match = re.search(r"\[.*]", response, re.DOTALL)
-                if match:
-                    try:
-                        search_terms = json.loads(match.group())
-                    except Exception as e:
-                        # 这里保留重试流程，但必须记录 LLM 返回的非标准 JSON，
-                        # 否则后续排查搜索词为空时无法定位
-                        # 是模型格式问题还是解析逻辑问题。
-                        logger.warning(f"failed to generate video terms: {str(e)}")
+                try:
+                    search_terms = _extract_embedded_json(response, "[")
+                except ValueError as e:
+                    logger.warning(f"failed to generate video terms: {str(e)}")
 
-        if search_terms and len(search_terms) > 0:
+        # Apply the same contract to direct JSON and prose-wrapped recovery.
+        # Otherwise a nonempty array of numbers or objects reaches material search.
+        if not isinstance(search_terms, list) or not all(
+            isinstance(term, str) for term in search_terms
+        ):
+            logger.error("response is not a list of strings.")
+            search_terms = []
+
+        # The model may ignore the requested count or return blank strings.
+        # Enforce the prompt contract before material providers are contacted;
+        # repeated topics remain meaningful in chronological mode.
+        if keyword_language == "zh" or split_commas:
+            search_terms = utils.split_comma_separated_terms(", ".join(search_terms))[:amount]
+        else:
+            search_terms = [
+                term.strip() for term in search_terms if utils.split_comma_separated_terms(term)
+            ][:amount]
+        if keyword_language == "zh" and not all(map(utils.contains_han, search_terms)):
+            logger.warning("some video search terms did not contain Chinese characters")
+            search_terms = []
+        if search_terms:
             break
-        if i < _max_retries:
+        if i < _max_retries - 1:
             logger.warning(f"failed to generate video terms, trying again... {i + 1}")
 
     logger.success(f"completed: \n{search_terms}")
@@ -935,9 +747,8 @@ def _social_language_instruction(language: str | None) -> str:
 
 def _clamp_text(text, max_length: int) -> str:
     value = ("" if text is None else str(text)).strip()
-    if max_length and len(value) > max_length:
-        return value[:max_length].rstrip()
-    return value
+    # The text is published as it is, so it must not end inside a word.
+    return utils.cut_at_word(value, max_length) if max_length else value
 
 
 def _normalize_hashtags(raw, count: int) -> List[str]:
@@ -949,7 +760,8 @@ def _normalize_hashtags(raw, count: int) -> List[str]:
     重复标签或不符合常见格式的 hashtag。
     """
     if isinstance(raw, str):
-        candidates = re.split(r"[\s,]+", raw)
+        # CJK text separates tags with ，、； and no spaces; # starts a new tag.
+        candidates = re.split(r"[\s,，、;；#]+", raw)
     elif isinstance(raw, (list, tuple)):
         # 数组里的每一项视为一个完整标签，因此 "du lich" 会变成
         # "#dulich"，而不是拆成两个标签。
@@ -960,10 +772,27 @@ def _normalize_hashtags(raw, count: int) -> List[str]:
     seen = set()
     result: List[str] = []
     for item in candidates:
-        tag = re.sub(r"[^\w]", "", item, flags=re.UNICODE)
+        # 印地语、泰语等依赖组合符，不能像 \w 那样直接删除。但组合符必须
+        # 附着于保留的字符；emoji 被删除后，其变体选择符也应丢弃，否则
+        # #☕️ 会留下只有不可见字符的标签，#coffee☕️ 也无法与 #coffee 去重。
+        # 数字本身会保留，因此还需清理 emoji 展示选择符和键帽组合符，
+        # 让 #1️⃣ 与 #1 一致；其它语言组合符和 CJK 字形变体仍按附着规则保留。
+        characters = []
+        can_attach_mark = False
+        for character in item:
+            if character in {"\ufe0e", "\ufe0f", "\u20e3"}:
+                can_attach_mark = False
+            elif character.isalnum() or character == "_":
+                characters.append(character)
+                can_attach_mark = True
+            elif can_attach_mark and unicodedata.category(character).startswith("M"):
+                characters.append(character)
+            else:
+                can_attach_mark = False
+        tag = "".join(characters)
         if not tag:
             continue
-        key = tag.lower()
+        key = unicodedata.normalize("NFC", tag.lower())
         if key in seen:
             continue
         seen.add(key)
@@ -999,9 +828,9 @@ Write engaging publishing metadata for a short video that will be posted on {lab
 ## Constraints
 1. Respond ONLY with a single valid minified JSON object. No markdown, no code fences, no commentary.
 2. The JSON must contain exactly these keys: "title", "caption", "hashtags".
-3. "title": a catchy hook, at most {spec['title_max']} characters.
-4. "caption": an engaging description that ends with a call to action, at most {spec['caption_max']} characters. Do not put hashtags inside the caption.
-5. "hashtags": a JSON array of exactly {spec['hashtag_count']} strings. Each must start with "#", contain no spaces, and be relevant to the topic and to {label}.
+3. "title": a catchy hook, at most {spec["title_max"]} characters.
+4. "caption": an engaging description that ends with a call to action, at most {spec["caption_max"]} characters. Do not put hashtags inside the caption.
+5. "hashtags": a JSON array of exactly {spec["hashtag_count"]} strings. Each must start with "#", contain no spaces, and be relevant to the topic and to {label}.
 6. {language_instruction}
 
 ## Output Example
@@ -1026,9 +855,7 @@ def _parse_social_metadata(response: str, platform: str) -> dict:
     except Exception:
         # 部分模型会在 JSON 外层包一段说明文字或 markdown fence。
         # API 调用方只需要稳定结构，所以这里尝试提取第一个 JSON object。
-        match = re.search(r"\{.*\}", response or "", re.DOTALL)
-        if match:
-            data = json.loads(match.group())
+        data = _extract_embedded_json(response, "{")
 
     if not isinstance(data, dict):
         raise ValueError("social metadata response is not a JSON object")
@@ -1043,6 +870,47 @@ def _parse_social_metadata(response: str, platform: str) -> dict:
     return {"title": title, "caption": caption, "hashtags": hashtags}
 
 
+# A period with a following space is not the end of the first sentence when
+# it marks a numbered tip at the start of a line ("1. Save weekly."), closes a
+# dotted abbreviation ("U.S. policy", "10:30 a.m."), or follows a short title
+# ("No. 1", "Mr. Smith", "Fig. 3"). "My score is 42." and "option A." still end
+# the sentence. "2.0" has no space after the dot and never reaches this check.
+_SOCIAL_TITLE_ABBREVIATIONS = frozenset(
+    {
+        *("no", "fig", "vol", "mr", "mrs", "ms", "dr", "st", "prof", "jr", "sr", "mt", "vs"),
+        *("gen", "lt", "col", "capt", "sgt", "sen", "gov"),
+        # Portuguese and Spanish titles: "a Dra. Ana", "la Srta. López", "Sto. Antônio".
+        *("srs", "sres", "sra", "sras", "srta", "srtas", "dra", "dras"),
+        *("profa", "profas", "sta", "sto", "dña"),
+    }
+)
+_SOCIAL_TITLE_BREAK = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*")
+_SOCIAL_TITLE_TOKEN = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+$|[0-9]+$")
+
+
+def _first_social_title_sentence(script: str) -> str:
+    """Return the first sentence of a fallback title."""
+    for match in _SOCIAL_TITLE_BREAK.finditer(script):
+        punctuation = script[match.start() - 1]
+        if punctuation != ".":
+            return script[: match.start()]
+        head = script[: match.start() - 1]
+        token = _SOCIAL_TITLE_TOKEN.search(head)
+        if token is None:
+            return script[: match.start()]
+        word = token.group()
+        before = head[: token.start()].rstrip(" \t")
+        if word.isdigit():
+            is_marker = not before or before.endswith("\n")
+        elif len(word) == 1:
+            is_marker = before.endswith(".")
+        else:
+            is_marker = word.lower() in _SOCIAL_TITLE_ABBREVIATIONS
+        if not is_marker:
+            return script[: match.start()]
+    return script
+
+
 def _fallback_social_metadata(
     video_subject: str, video_script: str, platform: str
 ) -> dict:
@@ -1052,15 +920,13 @@ def _fallback_social_metadata(
 
     title = subject
     if not title and script:
-        # 没有主题时，用脚本第一句兜底生成 title，避免接口返回空标题。
-        title = re.split(r"(?<=[.!?。！？])\s+", script)[0]
+        # 中日文句末通常没有空格；英文仍要求空白，避免拆开 2.0 等数字。
+        title = _first_social_title_sentence(script)
 
     return {
         "title": _clamp_text(title, spec["title_max"]),
         "caption": _clamp_text(script or subject, spec["caption_max"]),
-        "hashtags": _normalize_hashtags(
-            DEFAULT_SOCIAL_HASHTAGS, spec["hashtag_count"]
-        ),
+        "hashtags": _normalize_hashtags(DEFAULT_SOCIAL_HASHTAGS, spec["hashtag_count"]),
     }
 
 
@@ -1079,6 +945,8 @@ def generate_social_metadata(
     """
     platform = _resolve_social_platform(platform)
     language = _normalize_social_language(language)
+    # Pause tags are for the narration. Without an LLM the script is the caption.
+    video_script = utils.remove_pause_tags(video_script or "")
     video_subject = _limit_social_text(
         video_subject, MAX_SOCIAL_SUBJECT_LENGTH, "video_subject"
     )
@@ -1091,15 +959,14 @@ def generate_social_metadata(
         language=language,
         platform=platform,
     )
-    logger.info(
-        f"generating social metadata: platform={platform}, language={language}"
-    )
+    logger.info(f"generating social metadata: platform={platform}, language={language}")
 
     response = ""
     for i in range(_max_retries):
         try:
-            response = _generate_response(prompt)
-            if isinstance(response, str) and "Error: " in response:
+            with _json_answer():
+                response = _generate_response(prompt)
+            if isinstance(response, str) and response.startswith("Error: "):
                 logger.error(f"failed to generate social metadata: {response}")
                 break
             metadata = _parse_social_metadata(response, platform)
@@ -1129,4 +996,3 @@ if __name__ == "__main__":
     )
     print("######################")
     print(search_terms)
-    
